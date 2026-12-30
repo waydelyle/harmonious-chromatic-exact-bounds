@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+*.pyo
+*.o
+work/
+verify_drat
+harm_sat
+.DS_Store

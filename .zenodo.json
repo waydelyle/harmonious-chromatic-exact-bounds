@@ -1,0 +1,47 @@
+{
+  "title": "Exact Harmonious Chromatic Numbers and Certified Bounds for Cages, Johnson Graphs, Hypercubes, Square Tori, and Second DIMACS Challenge Benchmarks",
+  "upload_type": "software",
+  "description": "Machine-verifiable harmonious coloring witnesses, G^2-clique lower bounds, exact pair-conflict maximum independent set proofs, and SAT/DRAT unsatisfiability certificates for cages (McGee, GQ(3,3), Balaban 10-cage), Johnson graphs J(6,3), J(7,3), J(8,3), Kneser graph K(7,3), hypercubes Q_4 to Q_7, square grids and tori, and 12 Second DIMACS Implementation Challenge benchmarks.",
+  "creators": [
+    {
+      "name": "Lyle, Wayde",
+      "affiliation": "Independent (Isle of Man)",
+      "orcid": "0009-0002-3379-4540"
+    }
+  ],
+  "license": "MIT",
+  "keywords": [
+    "harmonious chromatic number",
+    "graph coloring",
+    "SAT",
+    "DRAT proof",
+    "DIMACS",
+    "hypercube",
+    "Johnson graph",
+    "cage graph",
+    "generalized quadrangle",
+    "square torus"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "10.5281/zenodo.25788510",
+      "relation": "references",
+      "scheme": "doi"
+    },
+    {
+      "identifier": "10.1016/0012-365X(91)90257-3",
+      "relation": "cites",
+      "scheme": "doi"
+    },
+    {
+      "identifier": "arXiv:2605.18634",
+      "relation": "cites",
+      "scheme": "arxiv"
+    },
+    {
+      "identifier": "arXiv:2206.04822",
+      "relation": "cites",
+      "scheme": "arxiv"
+    }
+  ]
+}
