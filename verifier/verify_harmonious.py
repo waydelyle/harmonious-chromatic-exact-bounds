@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 Independent zero-shared-code verifier for harmonious colorings.
-Loads either a DIMACS .col graph or constructs standard benchmark graphs from scratch,
-reads a serialized witness coloring file, and strictly audits:
+Loads either a DIMACS .col graph or constructs standard benchmark graphs from
+first principles, reads a serialized witness coloring file, and strictly audits:
   1. Vertex count and range [0, n-1] complete coverage.
   2. Color range [0, k-1] and exact distinct color count.
   3. Proper vertex coloring: c(u) != c(v) for every edge (u, v).
@@ -21,32 +21,88 @@ Exits with code 0 only if 100% valid; exits non-zero on any violation.
 """
 import sys
 
+sys.dont_write_bytecode = True
 
-def load_dimacs_col(path):
+import os
+import tempfile
+from pathlib import Path
+
+_VERIFIER_DIR = os.path.dirname(os.path.abspath(__file__))
+if _VERIFIER_DIR not in sys.path:
+    sys.path.insert(0, _VERIFIER_DIR)
+
+from release_io import (
+    MAX_TEXT_FILE_BYTES,
+    decode_strict_utf8_lf,
+    parse_strict_int,
+    read_cached_repo_bytes,
+    read_regular_bytes,
+    require,
+    require_clean_str,
+    require_int,
+    resolve_safe_path,
+    split_lf_lines,
+)
+
+
+def _read_text_input(
+    raw_path: str,
+    *,
+    bytes_cache: dict[str, bytes] | None = None,
+    repo_root: Path | None = None,
+    label: str = "input",
+) -> str:
+    require_clean_str(raw_path, label)
+    if bytes_cache is not None and repo_root is not None and not raw_path.startswith("/"):
+        raw = read_cached_repo_bytes(repo_root, raw_path, bytes_cache, max_bytes=MAX_TEXT_FILE_BYTES)
+    else:
+        raw = read_regular_bytes(raw_path, max_bytes=MAX_TEXT_FILE_BYTES, base_dir=repo_root, label=label)
+    return decode_strict_utf8_lf(raw, label=label, require_trailing_lf=True)
+
+
+def load_dimacs_col(
+    path: str,
+    *,
+    bytes_cache: dict[str, bytes] | None = None,
+    repo_root: Path | None = None,
+) -> tuple[int, list[tuple[int, int]]]:
+    text = _read_text_input(path, bytes_cache=bytes_cache, repo_root=repo_root, label=f"DIMACS {path}")
     n = 0
-    edges = set()
-    with open(path, "r") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("c"):
-                continue
-            parts = line.split()
-            if parts[0] == "p":
-                n = int(parts[2])
-            elif parts[0] == "e":
-                u = int(parts[1]) - 1
-                v = int(parts[2]) - 1
-                if u != v:
-                    edges.add((min(u, v), max(u, v)))
-                n = max(n, u + 1, v + 1)
+    edges: set[tuple[int, int]] = set()
+    for line_no, raw_line in enumerate(split_lf_lines(text), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("c"):
+            continue
+        parts = line.split()
+        if parts[0] == "p":
+            require(len(parts) == 4, f"DIMACS {path}:{line_no}: malformed header line")
+            require(parts[1] in ("edge", "col"), f"DIMACS {path}:{line_no}: unexpected format {parts[1]!r}")
+            n = parse_strict_int(parts[2], f"DIMACS {path}:{line_no} n", minimum=1)
+            parse_strict_int(parts[3], f"DIMACS {path}:{line_no} m", minimum=0)
+        elif parts[0] == "e":
+            require(len(parts) == 3, f"DIMACS {path}:{line_no}: malformed edge line")
+            u = parse_strict_int(parts[1], f"DIMACS {path}:{line_no} u", minimum=1) - 1
+            v = parse_strict_int(parts[2], f"DIMACS {path}:{line_no} v", minimum=1) - 1
+            if u != v:
+                edges.add((min(u, v), max(u, v)))
+            n = max(n, u + 1, v + 1)
+        else:
+            raise ValueError(f"DIMACS {path}:{line_no}: unexpected record type {parts[0]!r}")
+    require(n >= 1, f"DIMACS {path}: empty graph")
     return n, sorted(edges)
 
 
-def build_named_graph_scratch(spec):
+def build_named_graph(
+    spec: str,
+    *,
+    bytes_cache: dict[str, bytes] | None = None,
+    repo_root: Path | None = None,
+) -> tuple[int, list[tuple[int, int]]]:
+    require_clean_str(spec, "graph spec")
     if spec.startswith("dimacs:"):
-        return load_dimacs_col(spec[7:])
-    if spec.startswith("Q") and spec[1:].isdigit():
-        d = int(spec[1:])
+        return load_dimacs_col(spec[7:], bytes_cache=bytes_cache, repo_root=repo_root)
+    if spec.startswith("Q") and spec[1:].isascii() and spec[1:].isdigit():
+        d = parse_strict_int(spec[1:], "hypercube dimension", minimum=1, maximum=16)
         n = 1 << d
         edges = []
         for u in range(n):
@@ -56,8 +112,10 @@ def build_named_graph_scratch(spec):
                     edges.append((u, v))
         return n, edges
     if spec.startswith("P") and "x" in spec:
-        a, b = spec[1:].split("x")
-        m, n_cols = int(a), int(b)
+        parts = spec[1:].split("x")
+        require(len(parts) == 2, f"Invalid grid spec: {spec!r}")
+        m = parse_strict_int(parts[0], "grid rows", minimum=1, maximum=1000)
+        n_cols = parse_strict_int(parts[1], "grid cols", minimum=1, maximum=1000)
         edges = []
         for i in range(m):
             for j in range(n_cols):
@@ -68,22 +126,26 @@ def build_named_graph_scratch(spec):
                     edges.append((u, i * n_cols + j + 1))
         return m * n_cols, sorted(set(edges))
     if spec.startswith("C") and "x" in spec:
-        a, b = spec[1:].split("x")
-        m, n_cols = int(a), int(b)
-        edges = set()
+        parts = spec[1:].split("x")
+        require(len(parts) == 2, f"Invalid torus spec: {spec!r}")
+        m = parse_strict_int(parts[0], "torus rows", minimum=3, maximum=1000)
+        n_cols = parse_strict_int(parts[1], "torus cols", minimum=3, maximum=1000)
+        edges_set: set[tuple[int, int]] = set()
         for i in range(m):
             for j in range(n_cols):
                 u = i * n_cols + j
                 v1 = ((i + 1) % m) * n_cols + j
                 v2 = i * n_cols + ((j + 1) % n_cols)
                 if u != v1:
-                    edges.add((min(u, v1), max(u, v1)))
+                    edges_set.add((min(u, v1), max(u, v1)))
                 if u != v2:
-                    edges.add((min(u, v2), max(u, v2)))
-        return m * n_cols, sorted(edges)
+                    edges_set.add((min(u, v2), max(u, v2)))
+        return m * n_cols, sorted(edges_set)
     if spec.startswith("K") and "_" in spec:
-        a, b = spec[1:].split("_")
-        nn, kk = int(a), int(b)
+        parts = spec[1:].split("_")
+        require(len(parts) == 2, f"Invalid Kneser spec: {spec!r}")
+        nn = parse_strict_int(parts[0], "Kneser n", minimum=1, maximum=20)
+        kk = parse_strict_int(parts[1], "Kneser k", minimum=1, maximum=nn)
         # Colexicographic order: ascending integer bitmask of k-subsets
         subs_mask = [m for m in range(1 << nn) if bin(m).count("1") == kk]
         edges = []
@@ -93,8 +155,10 @@ def build_named_graph_scratch(spec):
                     edges.append((i, j))
         return len(subs_mask), edges
     if spec.startswith("J") and "_" in spec:
-        a, b = spec[1:].split("_")
-        nn, kk = int(a), int(b)
+        parts = spec[1:].split("_")
+        require(len(parts) == 2, f"Invalid Johnson spec: {spec!r}")
+        nn = parse_strict_int(parts[0], "Johnson n", minimum=1, maximum=20)
+        kk = parse_strict_int(parts[1], "Johnson k", minimum=1, maximum=nn)
         # Colexicographic order: ascending integer bitmask of k-subsets
         subs_mask = [m for m in range(1 << nn) if bin(m).count("1") == kk]
         edges = []
@@ -104,33 +168,33 @@ def build_named_graph_scratch(spec):
                     edges.append((i, j))
         return len(subs_mask), edges
     if spec == "heawood":
-        edges = set()
+        edges_set = set()
         for i in range(14):
             for v in ((i + 1) % 14, (i + (5 if i % 2 == 0 else 9)) % 14):
-                edges.add((min(i, v), max(i, v)))
-        return 14, sorted(edges)
+                edges_set.add((min(i, v), max(i, v)))
+        return 14, sorted(edges_set)
     if spec == "mcgee":
         lcf = [12, 7, -7]
-        edges = set()
+        edges_set = set()
         for i in range(24):
             for v in ((i + 1) % 24, (i + lcf[i % 3]) % 24):
-                edges.add((min(i, v), max(i, v)))
-        return 24, sorted(edges)
+                edges_set.add((min(i, v), max(i, v)))
+        return 24, sorted(edges_set)
     if spec == "tutte_coxeter":
         lcf = [-13, -9, 7, -7, 9, 13]
-        edges = set()
+        edges_set = set()
         for i in range(30):
             for v in ((i + 1) % 30, (i + lcf[i % 6]) % 30):
-                edges.add((min(i, v), max(i, v)))
-        return 30, sorted(edges)
+                edges_set.add((min(i, v), max(i, v)))
+        return 30, sorted(edges_set)
     if spec == "pg2_3":
-        D = [0, 1, 3, 9]
-        edges = set()
+        diff_set = [0, 1, 3, 9]
+        edges_set = set()
         for y in range(13):
-            for d in D:
+            for d in diff_set:
                 x = (y + d) % 13
-                edges.add((x, 13 + y))
-        return 26, sorted(edges)
+                edges_set.add((x, 13 + y))
+        return 26, sorted(edges_set)
     if spec == "gq3_3":
         pts = []
         for a in range(3):
@@ -141,12 +205,12 @@ def build_named_graph_scratch(spec):
                         nz = [idx for idx, val in enumerate(v) if val != 0]
                         if nz and v[nz[0]] == 1:
                             pts.append(v)
-        assert len(pts) == 40
+        require(len(pts) == 40, f"GQ(3,3) expected 40 points, got {len(pts)}")
 
-        def symp(x, y):
+        def symp(x: tuple[int, int, int, int], y: tuple[int, int, int, int]) -> int:
             return (x[0] * y[1] - x[1] * y[0] + x[2] * y[3] - x[3] * y[2]) % 3
 
-        lines = set()
+        lines_set: set[tuple[int, ...]] = set()
         for i in range(40):
             for j in range(i + 1, 40):
                 if symp(pts[i], pts[j]) != 0:
@@ -161,10 +225,10 @@ def build_named_graph_scratch(spec):
                         inv = 1 if w[nz[0]] == 1 else 2
                         wn = tuple((inv * x) % 3 for x in w)
                         span_pts.add(pts.index(wn))
-                assert len(span_pts) == 4
-                lines.add(tuple(sorted(span_pts)))
-        lines = sorted(lines)
-        assert len(lines) == 40
+                require(len(span_pts) == 4, f"GQ(3,3) line size mismatch: {len(span_pts)}")
+                lines_set.add(tuple(sorted(span_pts)))
+        lines = sorted(lines_set)
+        require(len(lines) == 40, f"GQ(3,3) expected 40 lines, got {len(lines)}")
         edges = []
         for lid, ln in enumerate(lines):
             for p in ln:
@@ -177,20 +241,39 @@ def build_named_graph_scratch(spec):
             35, -29, 17, -17, 21, -25, 25, -33, 29, 9, 17, -27, 29, 19, -17, 9, -27, 31, -9, -17,
             -25, 9, 31, 13, -9, -21, -33, -17, -29, 29,
         ]
-        edges = set()
+        edges_set = set()
         for i in range(70):
             for v in ((i + 1) % 70, (i + lcf[i]) % 70):
-                edges.add((min(i, v), max(i, v)))
-        return 70, sorted(edges)
+                edges_set.add((min(i, v), max(i, v)))
+        return 70, sorted(edges_set)
     raise ValueError(f"Unknown graph spec: {spec}")
 
 
-def verify_coloring_dict(spec, coloring, declared_n=None, declared_k=None):
-    n, edges = build_named_graph_scratch(spec)
+def verify_coloring_dict(
+    spec: str,
+    coloring: dict[int, int],
+    declared_n: int | None = None,
+    declared_k: int | None = None,
+    *,
+    bytes_cache: dict[str, bytes] | None = None,
+    repo_root: Path | None = None,
+) -> tuple[bool, str]:
+    require(type(coloring) is dict, f"coloring must be dict, got {type(coloring).__name__}")
+    if declared_n is not None:
+        require_int(declared_n, "declared_n", minimum=1)
+    if declared_k is not None:
+        require_int(declared_k, "declared_k", minimum=1)
+
+    n, edges = build_named_graph(spec, bytes_cache=bytes_cache, repo_root=repo_root)
     if declared_n is not None and declared_n != n:
         return False, f"Vertex count mismatch: graph has {n}, witness declares {declared_n}"
     if len(coloring) != n:
         return False, f"Incomplete coloring: got {len(coloring)} vertices, expected {n}"
+    for key, val in coloring.items():
+        if type(key) is not int:
+            return False, f"Non-integer vertex key: {type(key).__name__}"
+        if type(val) is not int:
+            return False, f"Non-integer color value at vertex {key}: {type(val).__name__}"
     for v in range(n):
         if v not in coloring:
             return False, f"Missing vertex {v}"
@@ -198,7 +281,7 @@ def verify_coloring_dict(spec, coloring, declared_n=None, declared_k=None):
             return False, f"Color out of range at vertex {v}: {coloring[v]}"
 
     used_colors = sorted(set(coloring.values()))
-    pair_owner = {}
+    pair_owner: dict[tuple[int, int], tuple[int, int]] = {}
     for (u, v) in edges:
         cu, cv = coloring[u], coloring[v]
         if cu == cv:
@@ -219,33 +302,107 @@ def verify_coloring_dict(spec, coloring, declared_n=None, declared_k=None):
     )
 
 
-def verify_witness(spec, witness_path):
-    declared_n = None
-    declared_k = None
-    coloring = {}
-    with open(witness_path, "r") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            parts = line.split()
-            if parts[0] == "n":
-                declared_n = int(parts[1])
-            elif parts[0] == "k":
-                declared_k = int(parts[1])
-            else:
-                v = int(parts[0])
-                c = int(parts[1])
-                if v in coloring:
-                    return False, f"Duplicate vertex {v} in witness"
-                coloring[v] = c
-    return verify_coloring_dict(spec, coloring, declared_n=declared_n, declared_k=declared_k)
+def verify_witness(
+    spec: str,
+    witness_path: str,
+    *,
+    bytes_cache: dict[str, bytes] | None = None,
+    repo_root: Path | None = None,
+) -> tuple[bool, str]:
+    text = _read_text_input(
+        witness_path, bytes_cache=bytes_cache, repo_root=repo_root, label=f"witness {witness_path}"
+    )
+    declared_n: int | None = None
+    declared_k: int | None = None
+    coloring: dict[int, int] = {}
+    for line_no, raw_line in enumerate(split_lf_lines(text), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        require(len(parts) == 2, f"witness {witness_path}:{line_no}: expected 2 tokens, got {len(parts)}")
+        if parts[0] == "n":
+            require(declared_n is None, f"witness {witness_path}:{line_no}: duplicate n declaration")
+            declared_n = parse_strict_int(parts[1], f"witness {witness_path}:{line_no} n", minimum=1)
+        elif parts[0] == "k":
+            require(declared_k is None, f"witness {witness_path}:{line_no}: duplicate k declaration")
+            declared_k = parse_strict_int(parts[1], f"witness {witness_path}:{line_no} k", minimum=1)
+        else:
+            v = parse_strict_int(parts[0], f"witness {witness_path}:{line_no} vertex", minimum=0)
+            c = parse_strict_int(parts[1], f"witness {witness_path}:{line_no} color", minimum=0)
+            if v in coloring:
+                return False, f"Duplicate vertex {v} in witness"
+            coloring[v] = c
+    return verify_coloring_dict(
+        spec,
+        coloring,
+        declared_n=declared_n,
+        declared_k=declared_k,
+        bytes_cache=bytes_cache,
+        repo_root=repo_root,
+    )
+
+
+def run_selftest() -> None:
+    # Valid 7-coloring of Q_3 (merging antipodal vertices 0 and 7).
+    valid_q3 = {0: 0, 7: 0, 1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6}
+    ok, msg = verify_coloring_dict("Q3", valid_q3, declared_n=8, declared_k=7)
+    require(ok, f"Expected valid Q3 coloring, got: {msg}")
+
+    # Reject bool in coloring value or declared_k.
+    bad_bool = dict(valid_q3)
+    bad_bool[1] = True  # type: ignore[assignment]
+    ok_b, _ = verify_coloring_dict("Q3", bad_bool, declared_n=8, declared_k=7)
+    require(not ok_b, "Expected bool color value to be rejected")
+
+    bool_rejected = False
+    try:
+        verify_coloring_dict("Q3", valid_q3, declared_n=8, declared_k=True)  # type: ignore[arg-type]
+    except ValueError:
+        bool_rejected = True
+    require(bool_rejected, "Expected bool declared_k to raise ValueError")
+
+    # Reject CRLF witness and trailing-slash file path.
+    with tempfile.TemporaryDirectory(prefix="harm_selftest_") as td:
+        wit_path = os.path.join(td, "q3.wit")
+        with open(wit_path, "wb") as f:
+            f.write(b"n 8\r\nk 7\r\n0 0\r\n")
+        crlf_rejected = False
+        try:
+            verify_witness("Q3", wit_path)
+        except ValueError:
+            crlf_rejected = True
+        require(crlf_rejected, "Expected CRLF witness to be rejected")
+
+        slash_rejected = False
+        try:
+            resolve_safe_path(wit_path + "/", expect="file")
+        except ValueError:
+            slash_rejected = True
+        require(slash_rejected, "Expected trailing slash on file to be rejected")
+
+    print("[PASS] verify_harmonious.py selftest passed.")
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) == 2 and argv[1] == "--selftest":
+        run_selftest()
+        return 0
+    if len(argv) != 3:
+        print("Usage: verify_harmonious.py <graph_spec> <witness_path> | --selftest")
+        return 2
+    spec_raw = argv[1]
+    wit_raw = argv[2]
+    if spec_raw.startswith("dimacs:"):
+        col_safe = resolve_safe_path(spec_raw[7:], expect="file", label="dimacs path")
+        spec_clean = f"dimacs:{col_safe}"
+    else:
+        spec_clean = spec_raw
+    wit_safe = resolve_safe_path(wit_raw, expect="file", label="witness path")
+    ok, msg = verify_witness(spec_clean, str(wit_safe))
+    print(msg)
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        print("Usage: verify_harmonious.py <graph_spec> <witness_path>")
-        sys.exit(2)
-    ok, msg = verify_witness(sys.argv[1], sys.argv[2])
-    print(msg)
-    sys.exit(0 if ok else 1)
+    sys.exit(main(sys.argv))
